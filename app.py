@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import os
 import glob
-import tempfile
+import shutil
 import zipfile
 import numpy as np
 import pandas as pd
@@ -11,16 +11,20 @@ from streamlit_echarts import st_echarts
 st.set_page_config(page_title="沪深300 · 上市公司财务可视化", layout="wide")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "数据")
+# 优先相对路径；若不存在则回退到你本机的绝对路径
+_CANDIDATE_DATA_DIRS = [
+    os.path.join(BASE_DIR, "数据"),
+    r"G:\DillonClass\Visionalization\1.制作akshare网站（vib可视化）\数据",
+]
+DATA_DIR = next((p for p in _CANDIDATE_DATA_DIRS if os.path.isdir(p)), _CANDIDATE_DATA_DIRS[0])
+
 POOL_PATH = os.path.join(DATA_DIR, "hs300_pool.parquet")
-ETF_DIR = os.path.join(BASE_DIR, "2.FastAPI", "服务器端", "database", "etf历史数据", "除权")
 
 
 @st.cache_resource
 def prepare_stock_dir(data_dir: str) -> str:
     """
-    优先检查 data1.zip ~ data4.zip，解压到临时目录并合并；
-    如果没有 zip，则使用本地 数据/stocks 目录。
+    从 data1.zip ~ data4.zip 解压并合并股票目录。
     """
     zip_files = []
     for i in range(1, 5):
@@ -28,50 +32,95 @@ def prepare_stock_dir(data_dir: str) -> str:
         if os.path.exists(p):
             zip_files.append(p)
 
+    # 如果 zip 不存在，回退本地 stocks
     local_stocks = os.path.join(data_dir, "stocks")
+    if not zip_files:
+        return local_stocks
 
-    if zip_files:
+    # 解压目录放在 数据/_extracted_stocks，避免系统临时目录不好找
+    extract_root = os.path.join(data_dir, "_extracted_stocks")
+    try:
+        os.makedirs(extract_root, exist_ok=True)
+    except Exception:
+        import tempfile
         extract_root = os.path.join(tempfile.gettempdir(), "hs300_zip_stocks")
         os.makedirs(extract_root, exist_ok=True)
 
+    # 如果解压目录为空则解压；若 zip 更新过也重新解压
+    marker = os.path.join(extract_root, ".unzip_done")
+    need_unzip = not os.path.exists(marker)
+    if not need_unzip:
+        try:
+            extract_time = os.path.getmtime(marker)
+            need_unzip = any(os.path.getmtime(z) > extract_time for z in zip_files)
+        except Exception:
+            need_unzip = True
+
+    if need_unzip:
         for z in zip_files:
             try:
                 with zipfile.ZipFile(z, "r") as zf:
                     zf.extractall(extract_root)
             except Exception as e:
                 print(f"解压失败 {z}: {e}", flush=True)
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write("done")
 
-        # zip 内可能是 stocks/SZ000001/...，也可能是直接 SZ000001/...
+    # 递归找所有形如 SH600519 / SZ000001 / BJ430047 的股票文件夹
+    stock_dirs = []
+    for root, dirs, files in os.walk(extract_root):
+        base = os.path.basename(root)
+        if len(base) == 8 and base[:2].upper() in ("SH", "SZ", "BJ") and base[2:].isdigit():
+            if any(fn.endswith(".parquet") for fn in files):
+                stock_dirs.append(root)
+
+    if not stock_dirs:
+        # 兼容直接有 stocks 子目录
         candidate = os.path.join(extract_root, "stocks")
-        if os.path.isdir(candidate) and os.listdir(candidate):
+        if os.path.isdir(candidate):
             return candidate
-
-        # 如果直接是 SH/SZ 文件夹
-        for name in os.listdir(extract_root):
-            full = os.path.join(extract_root, name)
-            if os.path.isdir(full) and name[:2].upper() in ("SH", "SZ", "BJ"):
-                return extract_root
-
         return extract_root
 
-    return local_stocks
+    # 如果所有股票目录在同一个父目录下，直接返回父目录
+    parents = set(os.path.dirname(p) for p in stock_dirs)
+    if len(parents) == 1:
+        return next(iter(parents))
+
+    # 否则合并到一个统一目录
+    merged_dir = os.path.join(extract_root, "_merged_stocks")
+    os.makedirs(merged_dir, exist_ok=True)
+    for sd in stock_dirs:
+        code = os.path.basename(sd)
+        dst = os.path.join(merged_dir, code)
+        if os.path.exists(dst):
+            continue
+        try:
+            shutil.copytree(sd, dst)
+        except Exception:
+            # 已存在或不覆盖
+            pass
+    return merged_dir
 
 
 STOCK_DIR = prepare_stock_dir(DATA_DIR)
 
-# 如果 hs300_pool.parquet 也被打进 zip，解压目录里找一下兜底
+# 如果 hs300_pool.parquet 没在 DATA_DIR，尝试在解压目录附近找
 if not os.path.exists(POOL_PATH):
-    alt_pool = os.path.join(os.path.dirname(STOCK_DIR), "hs300_pool.parquet")
-    if os.path.exists(alt_pool):
-        POOL_PATH = alt_pool
+    for cand in [
+        os.path.join(os.path.dirname(STOCK_DIR), "hs300_pool.parquet"),
+        os.path.join(BASE_DIR, "hs300_pool.parquet"),
+        r"G:\DillonClass\Visionalization\1.制作akshare网站（vib可视化）\数据\hs300_pool.parquet",
+    ]:
+        if os.path.exists(cand):
+            POOL_PATH = cand
+            break
 
 st.title("沪深300 · 上市公司财务可视化")
-st.caption("数据来源：东方财富 F10 · 支持搜索沪深300全部公司 · 8 类交互图表 · 拓展 ETF 行情")
+st.caption("数据来源：东方财富 F10 · 支持搜索沪深300全部公司 · 8 类交互图表")
 
 
 @st.cache_data
 def load_stock_list():
-    """优先从 hs300_pool.parquet 读取全部300家；若没有，则回退扫描 stocks 目录"""
     items = []
     if os.path.exists(POOL_PATH) and os.path.getsize(POOL_PATH) > 0:
         try:
@@ -87,7 +136,6 @@ def load_stock_list():
         except Exception:
             pass
 
-    # 回退：扫描目录
     if os.path.isdir(STOCK_DIR):
         for folder in sorted(os.listdir(STOCK_DIR)):
             if os.path.exists(os.path.join(STOCK_DIR, folder, "dupont_em.parquet")):
@@ -118,7 +166,7 @@ def load_pool() -> pd.DataFrame:
 
 stocks = load_stock_list()
 if not stocks:
-    st.error("数据目录还没有抓取到公司，请先运行 fetch_all_hs300.py")
+    st.error(f"未在 {STOCK_DIR} 找到公司数据，请确认 data1.zip~data4.zip 是否完整。")
     st.stop()
 
 options = [
