@@ -2,6 +2,7 @@
 import os
 import glob
 import shutil
+import tempfile
 import zipfile
 import numpy as np
 import pandas as pd
@@ -11,62 +12,66 @@ from streamlit_echarts import st_echarts
 st.set_page_config(page_title="沪深300 · 上市公司财务可视化", layout="wide")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# 优先相对路径；若不存在则回退到你本机的绝对路径
-_CANDIDATE_DATA_DIRS = [
-    os.path.join(BASE_DIR, "数据"),
-    r"G:\DillonClass\Visionalization\1.制作akshare网站（vib可视化）\数据",
-]
-DATA_DIR = next((p for p in _CANDIDATE_DATA_DIRS if os.path.isdir(p)), _CANDIDATE_DATA_DIRS[0])
-
-POOL_PATH = os.path.join(DATA_DIR, "hs300_pool.parquet")
 
 
 @st.cache_resource
-def prepare_stock_dir(data_dir: str) -> str:
+def prepare_stock_dir(base_dir: str):
     """
-    从 data1.zip ~ data4.zip 解压并合并股票目录。
+    直接从项目根目录读取 data1.zip ~ data4.zip，解压并合并。
     """
     zip_files = []
     for i in range(1, 5):
-        p = os.path.join(data_dir, f"data{i}.zip")
-        if os.path.exists(p):
+        p = os.path.join(base_dir, f"data{i}.zip")
+        if os.path.exists(p) and os.path.isfile(p):
             zip_files.append(p)
 
-    # 如果 zip 不存在，回退本地 stocks
-    local_stocks = os.path.join(data_dir, "stocks")
+    # 如果根目录没有，再兜底找 数据/data1.zip
     if not zip_files:
-        return local_stocks
+        data_dir = os.path.join(base_dir, "数据")
+        if os.path.isdir(data_dir):
+            for i in range(1, 5):
+                p = os.path.join(data_dir, f"data{i}.zip")
+                if os.path.exists(p) and os.path.isfile(p):
+                    zip_files.append(p)
 
-    # 解压目录放在 数据/_extracted_stocks，避免系统临时目录不好找
-    extract_root = os.path.join(data_dir, "_extracted_stocks")
-    try:
-        os.makedirs(extract_root, exist_ok=True)
-    except Exception:
-        import tempfile
-        extract_root = os.path.join(tempfile.gettempdir(), "hs300_zip_stocks")
-        os.makedirs(extract_root, exist_ok=True)
+    if not zip_files:
+        return None, f"未找到 data1.zip~data4.zip，已检查：{base_dir} 和 {os.path.join(base_dir, '数据')}"
 
-    # 如果解压目录为空则解压；若 zip 更新过也重新解压
+    extract_root = os.path.join(tempfile.gettempdir(), "hs300_zip_stocks_cloud")
+    os.makedirs(extract_root, exist_ok=True)
+
     marker = os.path.join(extract_root, ".unzip_done")
     need_unzip = not os.path.exists(marker)
     if not need_unzip:
         try:
-            extract_time = os.path.getmtime(marker)
-            need_unzip = any(os.path.getmtime(z) > extract_time for z in zip_files)
+            marker_time = os.path.getmtime(marker)
+            need_unzip = any(os.path.getmtime(z) > marker_time for z in zip_files)
         except Exception:
             need_unzip = True
 
     if need_unzip:
+        # 清理旧解压
+        for name in os.listdir(extract_root):
+            p = os.path.join(extract_root, name)
+            try:
+                if os.path.isdir(p):
+                    shutil.rmtree(p)
+                else:
+                    os.remove(p)
+            except Exception:
+                pass
+
         for z in zip_files:
             try:
                 with zipfile.ZipFile(z, "r") as zf:
                     zf.extractall(extract_root)
             except Exception as e:
-                print(f"解压失败 {z}: {e}", flush=True)
+                return None, f"解压失败 {z}: {e}"
+
         with open(marker, "w", encoding="utf-8") as f:
             f.write("done")
 
-    # 递归找所有形如 SH600519 / SZ000001 / BJ430047 的股票文件夹
+    # 递归找所有 SH/SZ/BJ + 6位数字 且含 parquet 的文件夹
     stock_dirs = []
     for root, dirs, files in os.walk(extract_root):
         base = os.path.basename(root)
@@ -75,77 +80,71 @@ def prepare_stock_dir(data_dir: str) -> str:
                 stock_dirs.append(root)
 
     if not stock_dirs:
-        # 兼容直接有 stocks 子目录
-        candidate = os.path.join(extract_root, "stocks")
-        if os.path.isdir(candidate):
-            return candidate
-        return extract_root
+        return None, f"zip 已解压到 {extract_root}，但没找到 SH/SZ/BJ 股票文件夹"
 
-    # 如果所有股票目录在同一个父目录下，直接返回父目录
     parents = set(os.path.dirname(p) for p in stock_dirs)
     if len(parents) == 1:
-        return next(iter(parents))
+        parent = next(iter(parents))
+        return parent, f"从 {len(zip_files)} 个 zip 解压，共识别 {len(stock_dirs)} 家公司 -> {parent}"
 
-    # 否则合并到一个统一目录
     merged_dir = os.path.join(extract_root, "_merged_stocks")
     os.makedirs(merged_dir, exist_ok=True)
     for sd in stock_dirs:
         code = os.path.basename(sd)
         dst = os.path.join(merged_dir, code)
-        if os.path.exists(dst):
-            continue
-        try:
-            shutil.copytree(sd, dst)
-        except Exception:
-            # 已存在或不覆盖
-            pass
-    return merged_dir
+        if not os.path.exists(dst):
+            try:
+                shutil.copytree(sd, dst)
+            except Exception:
+                pass
+    return merged_dir, f"合并 {len(stock_dirs)} 家公司 -> {merged_dir}"
 
 
-STOCK_DIR = prepare_stock_dir(DATA_DIR)
+STOCK_DIR, stock_dir_msg = prepare_stock_dir(BASE_DIR)
 
-# 如果 hs300_pool.parquet 没在 DATA_DIR，尝试在解压目录附近找
-if not os.path.exists(POOL_PATH):
-    for cand in [
-        os.path.join(os.path.dirname(STOCK_DIR), "hs300_pool.parquet"),
-        os.path.join(BASE_DIR, "hs300_pool.parquet"),
-        r"G:\DillonClass\Visionalization\1.制作akshare网站（vib可视化）\数据\hs300_pool.parquet",
-    ]:
-        if os.path.exists(cand):
-            POOL_PATH = cand
-            break
+# 找 hs300_pool.parquet
+POOL_PATH = None
+for cand in [
+    os.path.join(BASE_DIR, "hs300_pool.parquet"),
+    os.path.join(BASE_DIR, "数据", "hs300_pool.parquet"),
+    os.path.join(os.path.dirname(STOCK_DIR or ""), "hs300_pool.parquet"),
+]:
+    if cand and os.path.exists(cand):
+        POOL_PATH = cand
+        break
 
 st.title("沪深300 · 上市公司财务可视化")
 st.caption("数据来源：东方财富 F10 · 支持搜索沪深300全部公司 · 8 类交互图表")
 
 
 @st.cache_data
-def load_stock_list():
+def load_stock_list(stock_dir: str, pool_path: str):
     items = []
-    if os.path.exists(POOL_PATH) and os.path.getsize(POOL_PATH) > 0:
+    if pool_path and os.path.exists(pool_path) and os.path.getsize(pool_path) > 0:
         try:
-            df = pd.read_parquet(POOL_PATH)
+            df = pd.read_parquet(pool_path)
             for _, r in df.iterrows():
                 fc = str(r["full_code"])
                 nm = str(r.get("name", fc))
                 ind = str(r.get("industry", "") or "")
-                if os.path.isdir(os.path.join(STOCK_DIR, fc)):
+                if stock_dir and os.path.isdir(os.path.join(stock_dir, fc)):
                     items.append((fc, nm, ind))
             if items:
                 return items
         except Exception:
             pass
 
-    if os.path.isdir(STOCK_DIR):
-        for folder in sorted(os.listdir(STOCK_DIR)):
-            if os.path.exists(os.path.join(STOCK_DIR, folder, "dupont_em.parquet")):
+    if stock_dir and os.path.isdir(stock_dir):
+        for folder in sorted(os.listdir(stock_dir)):
+            fp = os.path.join(stock_dir, folder)
+            if os.path.isdir(fp) and os.path.exists(os.path.join(fp, "dupont_em.parquet")):
                 items.append((folder, folder, ""))
     return items
 
 
 @st.cache_data
-def load_file(full_code: str, filename: str) -> pd.DataFrame:
-    p = os.path.join(STOCK_DIR, full_code, filename)
+def load_file(full_code: str, filename: str, stock_dir: str) -> pd.DataFrame:
+    p = os.path.join(stock_dir, full_code, filename)
     if not os.path.exists(p) or os.path.getsize(p) == 0:
         return pd.DataFrame()
     try:
@@ -155,18 +154,29 @@ def load_file(full_code: str, filename: str) -> pd.DataFrame:
 
 
 @st.cache_data
-def load_pool() -> pd.DataFrame:
-    if os.path.exists(POOL_PATH) and os.path.getsize(POOL_PATH) > 0:
+def load_pool(pool_path: str) -> pd.DataFrame:
+    if pool_path and os.path.exists(pool_path) and os.path.getsize(pool_path) > 0:
         try:
-            return pd.read_parquet(POOL_PATH)
+            return pd.read_parquet(pool_path)
         except Exception:
             return pd.DataFrame()
     return pd.DataFrame()
 
 
-stocks = load_stock_list()
+if STOCK_DIR is None:
+    st.error(stock_dir_msg)
+    st.stop()
+
+st.caption(stock_dir_msg)
+
+stocks = load_stock_list(STOCK_DIR, POOL_PATH)
 if not stocks:
-    st.error(f"未在 {STOCK_DIR} 找到公司数据，请确认 data1.zip~data4.zip 是否完整。")
+    st.error(
+        f"未找到公司数据。\n"
+        f"STOCK_DIR={STOCK_DIR}\n"
+        f"POOL_PATH={POOL_PATH}\n"
+        f"请确认 GitHub 根目录有 data1.zip~data4.zip 和 hs300_pool.parquet。"
+    )
     st.stop()
 
 options = [
@@ -189,7 +199,7 @@ tab1, tab2 = st.tabs(["一、操盘必读", "二、财务分析"])
 with tab1:
     # ---------- ① 主营收入构成 ----------
     st.subheader("1. 主营收入构成")
-    df_mb = load_file(current_code, "chart_main_business.parquet")
+    df_mb = load_file(current_code, "chart_main_business.parquet", STOCK_DIR)
     if df_mb.empty:
         st.warning("暂无 main_business 数据")
     else:
@@ -267,7 +277,7 @@ with tab1:
 
     # ---------- ② 行业地位（HS300 同行池） ----------
     st.subheader("2. 行业地位")
-    df_pool = load_pool()
+    df_pool = load_pool(POOL_PATH)
     used_pool = False
     if not df_pool.empty:
         cur_row = df_pool[df_pool["full_code"] == current_code]
@@ -308,36 +318,13 @@ with tab1:
                     used_pool = True
 
     if not used_pool:
-        df_ind = load_file(current_code, "chart_industry_status.parquet")
-        if df_ind.empty:
-            st.info("暂无同行业对比数据（可能该行业在沪深300池中仅此一家，或尚未抓到行业标签）")
-        else:
-            df_plot = df_ind.dropna(subset=["revenue_yi"]).sort_values("revenue_yi", ascending=True).reset_index(drop=True)
-            names = df_plot["name"].astype(str).tolist()
-            values = [round(float(v), 2) for v in df_plot["revenue_yi"].tolist()]
-            bar_data = [
-                {"value": val, "itemStyle": {"color": "#ff7f0e" if is_t else "#91caff"}}
-                for val, is_t in zip(values, df_plot["is_target"].tolist())
-            ]
-            options_bar = {
-                "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
-                "grid": {"left": "3%", "right": "8%", "bottom": "3%", "top": "5%", "containLabel": True},
-                "xAxis": {"type": "value", "name": "营业收入(亿元)"},
-                "yAxis": {"type": "category", "data": names, "axisLabel": {"fontSize": 12}},
-                "series": [{
-                    "type": "bar",
-                    "data": bar_data,
-                    "barMaxWidth": 22,
-                    "label": {"show": True, "position": "right", "formatter": "{c} 亿"},
-                }],
-            }
-            st_echarts(options=options_bar, height=f"{max(380, len(names) * 26 + 80)}px", key=f"ind_{current_code}")
+        st.info("暂无同行业对比数据（可能该行业在沪深300池中仅此一家，或尚未抓到行业标签）")
 
     st.divider()
 
     # ---------- ③ 估值分析 ----------
     st.subheader("3. 估值分析（PE / PB 历史走势）")
-    df_val = load_file(current_code, "valuation_lg_history.parquet")
+    df_val = load_file(current_code, "valuation_lg_history.parquet", STOCK_DIR)
     if df_val.empty:
         st.warning("暂无估值历史数据")
     else:
@@ -391,7 +378,7 @@ with tab1:
 # =====================================================================
 with tab2:
     st.subheader("1. 归母净利润（年报 · 柱形折线双轴）")
-    df_np = load_file(current_code, "chart_netprofit_annual.parquet")
+    df_np = load_file(current_code, "chart_netprofit_annual.parquet", STOCK_DIR)
     if df_np.empty:
         st.warning("暂无归母净利润数据")
     else:
@@ -427,8 +414,8 @@ with tab2:
     st.divider()
 
     st.subheader("2. 收支拆解（桑基图）")
-    df_nodes = load_file(current_code, "chart_sankey_nodes.parquet")
-    df_links = load_file(current_code, "chart_sankey_links.parquet")
+    df_nodes = load_file(current_code, "chart_sankey_nodes.parquet", STOCK_DIR)
+    df_links = load_file(current_code, "chart_sankey_links.parquet", STOCK_DIR)
     if df_nodes.empty or df_links.empty:
         st.warning("暂无桑基图数据")
     else:
@@ -455,7 +442,7 @@ with tab2:
     st.divider()
 
     st.subheader("3. 五大财务能力（雷达图）")
-    df_radar = load_file(current_code, "chart_radar_metrics.parquet")
+    df_radar = load_file(current_code, "chart_radar_metrics.parquet", STOCK_DIR)
     if df_radar.empty:
         st.warning("暂无雷达图数据")
     else:
@@ -505,7 +492,7 @@ with tab2:
     st.divider()
 
     st.subheader("4. 股价 K 线（前复权 · 日线）")
-    df_k = load_file(current_code, "hist_qfq_daily.parquet")
+    df_k = load_file(current_code, "hist_qfq_daily.parquet", STOCK_DIR)
     if df_k.empty:
         st.warning("暂无 K 线数据")
     else:
